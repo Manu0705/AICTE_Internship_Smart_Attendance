@@ -176,71 +176,176 @@ class AttendanceSystem:
         messagebox.showinfo("Success", "Model Trained Successfully!")
 
     def get_images_and_labels(self, path):
-        image_paths = [os.path.join(path, f) for f in os.listdir(path)]
-        faces = []
+        """Extract face samples and IDs from images in the given path."""
+        detector = cv2.CascadeClassifier("haarcascade_frontalface_default.xml")
+        image_paths = [os.path.join(path, f) for f in os.listdir(path) if f.endswith(".jpg")]
+
+        face_samples = []
         ids = []
+
         for image_path in image_paths:
-            img = Image.open(image_path).convert("L")
-            img_np = np.array(img, "uint8")
-            id = int(os.path.split(image_path)[-1].split(".")[1])
-            faces.append(img_np)
-            ids.append(id)
-        return faces, ids
+            pil_image = Image.open(image_path).convert('L')
+            image_np = np.array(pil_image, 'uint8')
+
+            try:
+                # Assumes filename format: Name.ID.Sample.jpg
+                id_ = int(os.path.split(image_path)[-1].split(".")[1])
+            except (IndexError, ValueError):
+                continue
+
+            faces = detector.detectMultiScale(image_np)
+            for (x, y, w, h) in faces:
+                face_samples.append(image_np[y:y+h, x:x+w])
+                ids.append(id_)
+
+        return face_samples, ids
 
     def smart_attendance_window(self):
         self.smart_window = tk.Toplevel(self.window)
         self.smart_window.title("Smart Attendance")
         self.smart_window.geometry("600x400")
+
         tk.Label(self.smart_window, text="Enter Subject", font=('times', 14)).pack(pady=20)
         self.subject_entry = tk.Entry(self.smart_window, font=('times', 14))
         self.subject_entry.pack(pady=10)
-        tk.Button(self.smart_window, text="Start Attendance", command=self.start_smart_attendance, font=('times', 14), bg="SkyBlue1").pack(pady=10)
+
+        tk.Button(
+            self.smart_window,
+            text="Start Attendance",
+            command=self.start_smart_attendance,
+            font=('times', 14),
+            bg="SkyBlue1"
+        ).pack(pady=10)
 
     def start_smart_attendance(self):
         subject = self.subject_entry.get().strip()
         if not subject:
             messagebox.showerror("Error", "Please enter a subject.")
             return
-        
-        recognizer = cv2.face.LBPHFaceRecognizer_create()
-        recognizer.read("Training_Image_Label/trainner.yml")
-        cap = cv2.VideoCapture(0)
-        self.is_camera_on = True
-        self.close_camera_button.config(state=tk.NORMAL)  # Enable the Close Camera button
-        
-        attendance_marked = False
 
-        while self.is_camera_on:
+        trainer_path = "Training_Image_Label/trainner.yml"
+        cascade_path = "haarcascade_frontalface_default.xml"
+
+        if not os.path.exists(trainer_path):
+            messagebox.showerror("Error", "Trainer file not found. Please train the model first.")
+            return
+
+        if not os.path.exists(cascade_path):
+            messagebox.showerror("Error", "Cascade file not found.")
+            return
+
+        recognizer = cv2.face.LBPHFaceRecognizer_create()
+        recognizer.read(trainer_path)
+        detector = cv2.CascadeClassifier(cascade_path)
+
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            messagebox.showerror("Error", "Cannot access the camera.")
+            return
+        self.is_camera_on = True
+        attendance_marked = False
+        THRESHOLD = 60
+        TIMEOUT_SEC = 20
+        start_time = time.time()
+
+        while self.is_camera_on and (time.time() - start_time) < TIMEOUT_SEC:
             ret, frame = cap.read()
             if not ret:
+                print("Failed to read from camera.")
                 break
-            
+
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = self.detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(100, 100))
+            faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(100, 100))
+
             for (x, y, w, h) in faces:
                 id, confidence = recognizer.predict(gray[y:y + h, x:x + w])
-                if confidence < 100:  # Recognition is confident
+                if confidence < THRESHOLD:
                     self.mark_attendance(id, subject)
                     messagebox.showinfo("Attendance", f"Attendance marked for ID: {id}.")
                     attendance_marked = True
+                    self.is_camera_on = False
                     break
-            
-            if attendance_marked:
-                break  # Exit the loop after marking one attendance
-            
+
             cv2.imshow("Smart Attendance", frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):  # Option to quit manually
+            if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
 
         cap.release()
         cv2.destroyAllWindows()
         self.is_camera_on = False
-        self.close_camera_button.config(state=tk.DISABLED)  # Disable the Close Camera button
+
+        if not attendance_marked:
+            messagebox.showwarning("Timeout", "No recognized face detected within the time limit.")
+
+    def train_recognizer(self):
+        """Train LBPH recognizer using images from Training_Images folder."""
+        recognizer = cv2.face.LBPHFaceRecognizer_create()
+        faces, ids = self.get_images_and_labels("Training_Images")
+        if faces and ids:
+            os.makedirs("Training_Image_Label", exist_ok=True)
+            recognizer.train(faces, np.array(ids))
+            recognizer.save("Training_Image_Label/trainner.yml")
+            messagebox.showinfo("Success", "Model Trained Successfully!")
+        else:
+            messagebox.showwarning("Training", "No valid face data found.")
+
+
+    def recognize_and_mark_attendance(self, subject):
+        trainer_path = "Training_Image_Label/trainner.yml"
+        cascade_path = "haarcascade_frontalface_default.xml"
+
+        if not os.path.exists(trainer_path) or not os.path.exists(cascade_path):
+            messagebox.showerror("Error", "Required files not found.")
+            return
+
+        recognizer = cv2.face.LBPHFaceRecognizer_create()
+        recognizer.read(trainer_path)
+        detector = cv2.CascadeClassifier(cascade_path)
+
+        cap = cv2.VideoCapture(0)
+        self.is_camera_on = True
+        attendance_marked_for = None
+        THRESHOLD = 60
+        TIMEOUT_SEC = 20
+        start_time = time.time()
+
+        try:
+            while self.is_camera_on and (time.time() - start_time) < TIMEOUT_SEC:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = detector.detectMultiScale(gray, 1.1, 5)
+
+                for (x, y, w, h) in faces:
+                    label_id, distance = recognizer.predict(gray[y:y+h, x:x+w])
+                    color = (0, 255, 0) if distance < THRESHOLD else (0, 0, 255)
+                    cv2.rectangle(frame, (x, y), (x+w, y+h), color, 2)
+                    cv2.putText(frame, f"ID:{label_id} dist:{distance:.1f}", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+                    if distance < THRESHOLD:
+                        self.mark_attendance(student_id=label_id, subject=subject)
+                        attendance_marked_for = label_id
+                        self.is_camera_on = False
+                        break
+
+                cv2.imshow("Smart Attendance", frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+            self.is_camera_on = False
+
+        if attendance_marked_for is not None:
+            messagebox.showinfo("Attendance", f"Attendance marked for ID: {attendance_marked_for}.")
+        else:
+            messagebox.showwarning("Timeout", "No recognized face detected.")
 
     def mark_attendance(self, student_id, subject):
         folder = "SmartAttendance"
-        if not os.path.exists(folder):
-            os.makedirs(folder)
+        os.makedirs(folder, exist_ok=True)
         date_str = datetime.now().strftime("%Y-%m")
         filename = os.path.join(folder, f"{subject}_{date_str}.csv")
         with open(filename, mode='a', newline='') as file:
@@ -286,6 +391,7 @@ class AttendanceSystem:
                 tk.Label(self.admin_window, text=f"ID: {student['Enrollment']} - Name: {student['Name']}", font=('times', 12)).pack(pady=5)
         except FileNotFoundError:
             messagebox.showerror("Error", "No registered students found.")
+        self.admin_window.mainloop()
 
 if __name__ == "__main__":
     root = tk.Tk()
